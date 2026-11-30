@@ -219,8 +219,8 @@ async function wirelessStatus() {
   const ifaces = sections.filter((s) => s['.type'] === 'wifi-iface');
   // 실행 중인 무선 장치 이름 (phy0-ap0 등)과 각 장치의 phy
   const devs = await ubus('iwinfo', 'devices').then((d) => d.devices || [], () => null);
-  // 목록을 못 받으면 이름 규칙으로 추정 (AP는 phyN-apJ, 메시는 phyN-mesh0)
-  const names = devs || radios.flatMap((_, i) => [...[0, 1, 2, 3].map((j) => `phy${i}-ap${j}`), `phy${i}-mesh0`]);
+  // 목록을 못 받으면 이름 규칙으로 추정 (AP는 phyN-apJ, 메시는 phyN-mesh0, 클라이언트는 phyN-sta0)
+  const names = devs || radios.flatMap((_, i) => [...[0, 1, 2, 3].map((j) => `phy${i}-ap${j}`), `phy${i}-mesh0`, `phy${i}-sta0`]);
   const infos = (await Promise.all(names.map((n) => ubus('iwinfo', 'info', { device: n })
     .then((info) => ({ ifname: n, info }), () => null)))).filter(Boolean);
   const out = {};
@@ -243,8 +243,8 @@ async function wirelessStatus() {
       disabled: r.disabled === '1',
       config: cfgOf(r),
       interfaces: aps.map((s) => {
-        // 같은 SSID(메시는 메시 ID)의 실행 중 장치를 먼저 찾고, 없으면 순서대로(phyN-apJ / phyN-meshJ)
-        const kind = s.mode === 'mesh' ? 'mesh' : 'ap';
+        // 같은 SSID(메시는 메시 ID)의 실행 중 장치를 먼저 찾고, 없으면 순서대로(phyN-apJ / phyN-meshJ / phyN-staJ)
+        const kind = s.mode === 'mesh' ? 'mesh' : s.mode === 'sta' ? 'sta' : 'ap';
         const j = seq[kind] = (seq[kind] ?? -1) + 1;
         const name = kind === 'mesh' ? s.mesh_id : s.ssid;
         const hit = live.find((x) => !used.has(x.ifname) && name && x.info.ssid === name)
@@ -599,6 +599,15 @@ function kv(rows) {
   return dl;
 }
 
+// 지금 인터넷으로 쓰는 인터페이스 (대시보드). 유선 wan이 연결되어 있으면 wan,
+// 아니면 기본 경로가 있는 다른 연결(무선 인터넷 wwan 등), 그것도 없으면 findWan.
+function findInternet(dump) {
+  const wan = findWan(dump);
+  if (wan && wan.up) return wan;
+  const hasDefaultRoute = (i) => (i.route || []).some((r) => r.target === '0.0.0.0' && r.mask === 0);
+  return (dump.interface || []).find((i) => i.interface !== 'loopback' && i.up && hasDefaultRoute(i)) || wan;
+}
+
 function findWan(dump) {
   const list = (dump.interface || []).filter((i) => i.interface !== 'loopback');
   const hasDefaultRoute = (i) => (i.route || []).some((r) => r.target === '0.0.0.0' && r.mask === 0);
@@ -771,7 +780,7 @@ function dashboardPage(root) {
 
     // 인터넷
     if (nets.status === 'fulfilled') {
-      const wan = findWan(nets.value);
+      const wan = findInternet(nets.value);
       // 내부 네트워크는 보통 'lan'. 없으면 고정 IP이면서 기본 경로가 없는 첫 인터페이스
       const all = (nets.value.interface || []).filter((i) => i.interface !== 'loopback');
       const lan = all.find((i) => i.interface === 'lan')
@@ -784,7 +793,7 @@ function dashboardPage(root) {
         if (wan.up && addr) t.wanState.set('인터넷에 정상적으로 연결됨', 'ok');
         else if (wan.up || wan.pending) t.wanState.set('연결 중', 'warn');
         else t.wanState.set('연결 안 됨', 'bad');
-        t.wanProto.set(PROTO_LABEL[wan.proto] || wan.proto || '-');
+        t.wanProto.set((PROTO_LABEL[wan.proto] || wan.proto || '-') + (wan.interface === 'wwan' ? ' · 무선으로 연결' : ''));
         t.wanTime.set(wan.up ? fmtUptime(wan.uptime || 0) : '-');
         t.wanIp.set(addr ? addr.address : '-');
       }

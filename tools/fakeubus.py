@@ -395,6 +395,7 @@ class FakeUbus:
                        "validate_firmware_image": self.validate_firmware},
             "log": {"read": self.log_read},
             "iwinfo": {"txpowerlist": self.iw_txpowerlist, "info": self.iw_info, "assoclist": self.iw_assoclist,
+                       "scan": self.iw_scan,
                        "devices": self.iw_devices, "phyname": self.iw_phyname,
                        "countrylist": lambda sid, a: {"results": [
                            {"code": c, "country": n} for c, n in [
@@ -687,6 +688,47 @@ class FakeUbus:
             self.log("[fakeubus] LED 서비스를 다시 시작했습니다")
             return {"code": 0, "stdout": ""}
         return {"code": 127, "stderr": "not found\n"}
+
+    # ----- 무선 클라이언트(WLAN을 WAN으로) 흉내 -----
+    # 주변 무선: 이름, BSSID, 채널, 신호, 보안(wpa, 인증), 위쪽 공유기가 주는 주소 대역 (None = 기업용이라 접속 불가)
+    SCAN_APS = [
+        ("Cafe_Free_5G", "88:36:6c:10:20:01", 44, -55, ([2], ["psk"]), "192.168.0"),
+        ("Cafe_Free", "88:36:6c:10:20:00", 6, -60, ([2], ["psk"]), "192.168.0"),
+        ("Old-Router", "00:26:66:aa:00:01", 1, -63, ([2], ["psk"]), "192.168.1"),  # 이 공유기 내부 대역과 겹침
+        ("Hotel-Guest", "f0:9f:c2:00:00:05", 11, -71, ([], []), "10.10.0"),
+        ("Neighbor-WPA3", "a0:36:bc:00:00:09", 149, -79, ([3], ["sae"]), "192.168.50"),
+        ("Office-Corp", "00:1a:1e:00:00:42", 36, -68, ([2], ["802.1x"]), None),
+        ("", "00:11:22:33:44:55", 6, -75, ([2], ["psk"]), None),  # 이름을 숨긴 무선
+    ]
+
+    def iw_scan(self, sid, args):
+        radio = self._radio_of_ifname(args.get("device"))
+        if radio is None:
+            raise Status(UBUS_NOT_FOUND)
+        band = radio.get("band")
+        out = []
+        for ssid, bssid, ch, sig, (wpa, auth), _ in self.SCAN_APS:
+            if (ch <= 14) != (band == "2g"):
+                continue
+            enc = {"enabled": bool(auth), "wpa": wpa, "authentication": auth, "ciphers": ["ccmp"] if auth else []}
+            out.append({"ssid": ssid, "bssid": bssid.upper(), "mode": "Master", "channel": ch, "signal": sig,
+                        "quality": max(0, sig + 110), "quality_max": 70, "encryption": enc})
+        return {"results": out}
+
+    def _sta_upstream(self):
+        """켜져 있는 클라이언트 무선이 접속한 위쪽 무선 (이름, BSSID, 채널, 신호, 주소 대역). 못 붙었으면 None."""
+        sections = self.running["wireless"]
+        for s in sections:
+            if s[".type"] != "wifi-iface" or s.get("mode") != "sta" or s.get("disabled") == "1":
+                continue
+            radio = find_section(sections, s.get("device"))
+            if not radio or radio.get("disabled") == "1":
+                continue
+            for ssid, bssid, ch, sig, (wpa, auth), net in self.SCAN_APS:
+                if ssid and ssid == s.get("ssid") and net and (ch <= 14) == (radio.get("band") == "2g") \
+                        and (s.get("encryption", "none") == "none") == (not auth) and s.get("key") != "wrongpass1":
+                    return ssid, bssid.upper(), ch, sig, net
+        return None
 
     # ----- 메시 흉내 -----
     # 메시 MAC, 경유(None = 직접), 신호, 속도, br-lan MAC, IP(None = ARP에 없음), DHCP 이름(None = 고정 IP)
@@ -1161,6 +1203,18 @@ class FakeUbus:
             if sec.get("gateway"):
                 st["route"].append({"target": "0.0.0.0", "mask": 0, "nexthop": sec["gateway"], "source": "0.0.0.0/0"})
             st["dns-server"] = dns
+        elif proto == "dhcp" and name == "wwan":
+            up = self._sta_upstream()
+            st["l3_device"] = "phy%s-sta0" % (next((w.get("device") for w in self.running["wireless"]
+                                                   if w.get("mode") == "sta"), "radio0")[-1])
+            if not up:
+                st["up"], st["pending"] = False, True
+                st.pop("uptime")
+                return st
+            st["ipv4-address"].append({"address": up[4] + ".57", "mask": 24})
+            st["route"].append({"target": "0.0.0.0", "mask": 0, "nexthop": up[4] + ".1", "source": up[4] + ".57/32",
+                                "metric": int(sec.get("metric") or 0)})
+            st["dns-server"] = [up[4] + ".1"]
         elif proto == "dhcp":
             st["ipv4-address"].append({"address": "203.0.113.25", "mask": 24})
             st["route"].append({"target": "0.0.0.0", "mask": 0, "nexthop": "203.0.113.1", "source": "203.0.113.25/32"})
@@ -1183,7 +1237,7 @@ class FakeUbus:
 
     def _radio_of_ifname(self, ifname):
         """'phy1-ap0' -> radio1 설정 섹션 (wireless_status가 붙이는 이름 규칙과 같다)."""
-        m = re.match(r"^phy(\d+)-(?:ap|mesh)\d+$", str(ifname or ""))
+        m = re.match(r"^phy(\d+)-(?:ap|mesh|sta)\d+$", str(ifname or ""))
         return find_section(self.running["wireless"], "radio" + m.group(1)) if m else None
 
     def iw_txpowerlist(self, sid, args):
@@ -1235,6 +1289,12 @@ class FakeUbus:
         wpa = {"psk2": ([2], ["psk"]), "sae-mixed": ([2, 3], ["psk", "sae"]), "sae": ([3], ["sae"])}.get(enc)
         ifname = args.get("device")
         mesh = cfg.get("mode") == "mesh"
+        if cfg.get("mode") == "sta":  # 클라이언트: 접속에 성공했으면 위쪽 무선의 이름/BSSID/신호
+            up = self._sta_upstream()
+            return {"phy": "phy" + radio[".name"][-1], "ssid": up[0] if up else None, "mode": "Client",
+                    "bssid": up[1] if up else "00:00:00:00:00:00", "channel": up[2] if up else None,
+                    "signal": up[3] if up else None, "noise": -95, "hardware": {"name": "MediaTek MT7986"},
+                    "encryption": {"enabled": cfg.get("encryption", "none") != "none"}}
         return {"phy": "phy" + radio[".name"][-1], "ssid": cfg.get("mesh_id") if mesh else cfg.get("ssid"),
                 "mode": "Mesh Point" if mesh else "Master",
                 "bssid": "94:83:C4:CA:E%d:F%d" % (int(radio[".name"][-1]), int(ifname[-1])),
@@ -1324,7 +1384,7 @@ class FakeUbus:
                 cfg["network"] = as_list(cfg.get("network"))
                 cfg.setdefault("mode", "ap")
                 entry = {"section": iface[".name"], "config": cfg, "vlans": [], "stations": []}
-                kind = "mesh" if cfg["mode"] == "mesh" else "ap"
+                kind = cfg["mode"] if cfg["mode"] in ("mesh", "sta") else "ap"
                 n = counts[kind] = counts.get(kind, -1) + 1
                 if not disabled:
                     entry["ifname"] = "phy%s-%s%d" % (radio[".name"][-1], kind, n)

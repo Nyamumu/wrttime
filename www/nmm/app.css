@@ -227,6 +227,11 @@ td.pkg-desc { font-size: 13px; color: var(--muted); max-width: 420px; }
 .apk-log.apk-fail { color: var(--bad); }
 .diag-out { max-height: 60vh; margin: 12px 0 0; font-family: ui-monospace, Consolas, monospace; }
 .diag-out[hidden] { display: none; }
+.scan-box { margin: 0 0 8px; }
+.scan-box .table-wrap { max-height: 320px; overflow: auto; }
+.scan-box td.nowrap { white-space: nowrap; }
+.scan-box td:last-child { text-align: right; }
+@media (max-width: 520px) { .scan-box .dbm { display: none; } .scan-box td, .scan-box th { padding: 8px 4px; } }
 .chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 8px; }
 .chip { border: 1px solid var(--line); background: var(--panel); color: inherit; border-radius: 999px; padding: 3px 10px; font: inherit; font-size: 12px; cursor: pointer; }
 .chip:hover { border-color: var(--accent-strong); }

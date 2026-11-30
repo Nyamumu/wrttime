@@ -12,7 +12,7 @@
 				"session": [ "destroy" ],
 				"uci": [ "get", "changes", "configs" ],
 				"log": [ "read" ],
-				"iwinfo": [ "devices", "phyname", "info", "txpowerlist", "countrylist", "assoclist" ]
+				"iwinfo": [ "devices", "phyname", "info", "txpowerlist", "countrylist", "assoclist", "scan" ]
 			},
 			"uci": [ "network", "dhcp", "wireless", "firewall", "system", "ddns", "sqm", "igmpproxy", "upnpd", "dropbear", "banip", "uhttpd", "attendedsysupgrade" ],
 			"file": {

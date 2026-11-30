@@ -239,6 +239,29 @@ class SessionAndAcl(Base):
         self.assertEqual(self.call(sid, "file", "read", {"path": "/etc/wrttime-mesh.json"}), [4])
         self.assertEqual(self.call(sid, "file", "write", {"path": "/etc/wrttime-mesh.json", "data": "{}"}), [0])
 
+    def test_wifi_client_acl(self):
+        """무선 클라이언트: 주변 검색과 wwan/sta 설정이 배포용 ACL로 되고, 접속하면 wwan이 주소를 받는다."""
+        sid = self.login()
+        found = self.call(sid, "iwinfo", "scan", {"device": "phy1-ap0"})[1]["results"]
+        self.assertIn("Cafe_Free_5G", [r["ssid"] for r in found])
+        call = lambda *a: self.call(sid, *a)[0]
+        self.assertEqual(call("uci", "add", {"config": "network", "type": "interface", "name": "wwan",
+                                             "values": {"proto": "dhcp", "metric": "20"}}), 0)
+        zone = next(z for z in self.call(sid, "uci", "get", {"config": "firewall"})[1]["values"].values()
+                    if z.get("name") == "wan")
+        self.assertEqual(call("uci", "set", {"config": "firewall", "section": zone[".name"],
+                                             "values": {"network": ["wan", "wan6", "wwan"]}}), 0)
+        self.assertEqual(call("uci", "add", {"config": "wireless", "type": "wifi-iface", "name": "wrttime_sta",
+                                             "values": {"device": "radio1", "mode": "sta", "network": "wwan",
+                                                        "ssid": "Cafe_Free_5G", "encryption": "psk2", "key": "password123"}}), 0)
+        self.assertEqual(self.call(sid, "uci", "apply", {"rollback": True, "timeout": 60}), [0])
+        self.clock.now += 3
+        self.assertEqual(self.call(sid, "uci", "confirm"), [0])
+        wwan = next(i for i in self.call(sid, "network.interface", "dump")[1]["interface"] if i["interface"] == "wwan")
+        self.assertEqual(wwan["ipv4-address"][0]["address"], "192.168.0.57")
+        info = self.call(sid, "iwinfo", "info", {"device": "phy1-sta0"})[1]
+        self.assertEqual((info["mode"], info["ssid"]), ("Client", "Cafe_Free_5G"))
+
     def test_led_and_packagelist_acl(self):
         """LED 설정과 업그레이드 확인이 쓰는 호출이 배포용 ACL로 되는지 (LED 트리거는 링크를 푼 실제 경로도 검사)."""
         sid = self.login()

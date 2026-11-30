@@ -1,4 +1,5 @@
 // 무선 설정 (대역별: 켜기/끄기, 이름, 숨기기, 보안, 암호, 빠른 로밍(802.11r), 채널, 모드, 대역폭)
+// 아래에 '무선으로 인터넷 연결(클라이언트 모드)' 카드가 붙는다 (wificlient.js)
 
 const WIFI_APPLY_TIMEOUT = 120; // 무선으로 접속 중이면 새 이름/암호로 다시 붙을 시간이 필요하다
 
@@ -116,7 +117,8 @@ function wirelessPage(root) {
       if (alive && (res === 'applied' || res === 'rolledback')) load();
     });
     body.replaceChildren(...forms.map((f) => f.el),
-      h('section', { class: 'card' }, h('div', { class: 'actions', style: 'margin:0' }, applyBtn)));
+      h('section', { class: 'card' }, h('div', { class: 'actions', style: 'margin:0' }, applyBtn)),
+      wifiClientCard({ radios, ifaces, status, reload: load, isAlive: () => alive }));
   }
 
   load();
