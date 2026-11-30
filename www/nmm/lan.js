@@ -108,12 +108,13 @@ function dhcpPage(root) {
   let alive = true;
 
   async function load() {
-    let lan, sections, leases;
+    let lan, sections, leases, net;
     try {
-      [lan, sections, leases] = await Promise.all([
+      [lan, sections, leases, net] = await Promise.all([
         ubus('uci', 'get', { config: 'network', section: 'lan' }),
         uciSections('dhcp'),
         readLeases(),
+        uciSections('network'),
       ]);
     } catch (e) {
       const text = await loadFailureText(e);
@@ -127,10 +128,10 @@ function dhcpPage(root) {
       return;
     }
     const hosts = sections.filter((s) => s['.type'] === 'host');
-    render(readAddr(lan.values), dhcp, hosts, leases);
+    render(readAddr(lan.values), dhcp, hosts, leases, localNets(net || [], sections));
   }
 
-  function render(lanAddr, dhcp, hosts, leases) {
+  function render(lanAddr, dhcp, hosts, leases, nets) {
     const ignore = dhcp.ignore === '1';
     const onT = toggleEl(!ignore, 'DHCP 서버 사용 (연결한 기기에 주소를 자동으로 줍니다)');
     const start = h('input', { type: 'text', inputmode: 'numeric', value: dhcp.start || '100' });
@@ -183,7 +184,7 @@ function dhcpPage(root) {
         h('div', { class: 'card-head' }, h('h3', null, 'DHCP 서버')),
         onT.el, fields,
         h('div', { class: 'actions' }, applyBtn)),
-      staticLeaseCard(lanAddr, hosts, leases, () => { if (alive) load(); }),
+      staticLeaseCard(lanAddr, hosts, leases, () => { if (alive) load(); }, nets),
     );
   }
 
@@ -191,8 +192,25 @@ function dhcpPage(root) {
   return () => { alive = false; };
 }
 
+// 공유기가 고정 주소를 가진 내부 쪽 네트워크들 (내부 네트워크, 게스트, VLAN 네트워크 등).
+// 고정 IP 할당은 이 중 어느 대역의 주소든 쓸 수 있다. dhcpOn: 그 네트워크에서 DHCP 서버가 켜져 있는지.
+function localNets(net, dhcpSections) {
+  const label = { lan: '내부 네트워크', guest: '게스트 네트워크' };
+  return net.filter((s) => s['.type'] === 'interface' && s.proto === 'static' && s['.name'] !== 'loopback' && asList(s.ipaddr).length)
+    .map((s) => {
+      const a = readAddr(s);
+      const d = dhcpSections.find((x) => x['.type'] === 'dhcp' && (x.interface || x['.name']) === s['.name']);
+      return { name: s['.name'], label: label[s['.name']] || s['.name'], ip: a.ip, mask: a.mask,
+        dhcpOn: !!d && d.ignore !== '1' && d.dhcpv4 !== 'disabled' };
+    })
+    .filter((n) => isIPv4(n.ip) && isNetmask(n.mask));
+}
+
 // 고정 IP 할당 (dhcp host 섹션)
-function staticLeaseCard(lanAddr, hosts, leases, reload) {
+function staticLeaseCard(lanAddr, hosts, leases, reload, nets) {
+  // 주소가 속한 네트워크 (없으면 null)
+  const cidr = (n) => `${intToIp((ipToInt(n.ip) & ipToInt(n.mask)) >>> 0)}/${maskBits(n.mask)}`;
+  const netOf = (ipAddr) => (isIPv4(ipAddr || '') ? nets.find((n) => sameSubnet(ipAddr, n.ip, n.mask)) : null) || null;
   const rows = hosts.map((hst) => {
     const del = h('button', { class: 'btn btn-ghost btn-small', type: 'button' }, '삭제');
     del.addEventListener('click', async () => {
@@ -200,8 +218,10 @@ function staticLeaseCard(lanAddr, hosts, leases, reload) {
       const r = await runApply([{ op: 'delete', config: 'dhcp', section: hst['.name'] }]);
       if (r === 'applied' || r === 'rolledback') reload();
     });
+    const n = netOf(hst.ip);
     return h('tr', null,
       h('td', null, hst.name || '-'), h('td', null, asList(hst.mac).join(', ') || '-'), h('td', null, hst.ip || '-'),
+      h('td', null, n ? n.label : '-', n && !n.dhcpOn ? h('span', { class: 'muted' }, ' (DHCP 꺼짐)') : null),
       h('td', { class: 'actions-cell' }, del));
   });
 
@@ -219,7 +239,8 @@ function staticLeaseCard(lanAddr, hosts, leases, reload) {
   });
   const fName = formField('이름 (선택, 영문/숫자/-)', name);
   const fMac = formField('MAC 주소', mac);
-  const fIp = formField('할당할 IP 주소', ip);
+  const fIp = formField('할당할 IP 주소', ip,
+    nets.length > 1 ? `쓸 수 있는 대역: ${nets.map((n) => `${n.label} ${cidr(n)}`).join(', ')}` : '');
   const addBtn = h('button', { class: 'btn btn-inline', type: 'button' }, '추가');
   addBtn.addEventListener('click', async () => {
     [fName, fMac, fIp].forEach((f) => f.setError(null));
@@ -229,10 +250,13 @@ function staticLeaseCard(lanAddr, hosts, leases, reload) {
     if (!isMac(v.mac)) { fMac.setError('MAC 주소 형식이 올바르지 않습니다.'); bad = true; }
     else if (hosts.some((x) => asList(x.mac).map((m) => m.toLowerCase()).includes(v.mac))) { fMac.setError('이미 등록된 MAC 주소입니다.'); bad = true; }
     if (!isIPv4(v.ip)) { fIp.setError('IP 주소 형식이 올바르지 않습니다.'); bad = true; }
-    else if (!sameSubnet(v.ip, lanAddr.ip, lanAddr.mask)) { fIp.setError(`내부 네트워크(${lanAddr.ip}) 대역의 주소여야 합니다.`); bad = true; }
-    else if (v.ip === lanAddr.ip) { fIp.setError('공유기 주소는 쓸 수 없습니다.'); bad = true; }
+    else if (!netOf(v.ip)) {
+      fIp.setError(`공유기의 네트워크 대역 주소여야 합니다. (${nets.map((n) => `${n.label} ${cidr(n)}`).join(', ') || '내부 네트워크'})`); bad = true;
+    } else if (nets.some((n) => n.ip === v.ip)) { fIp.setError('공유기 주소는 쓸 수 없습니다.'); bad = true; }
     else if (hosts.some((x) => x.ip === v.ip)) { fIp.setError('이미 다른 기기에 할당된 주소입니다.'); bad = true; }
     if (bad) return;
+    const target = netOf(v.ip);
+    if (!target.dhcpOn && !await confirmDialog('고정 IP 할당', `${target.label}의 DHCP 서버가 꺼져 있어 DHCP 서버를 켜기 전까지는 이 할당이 쓰이지 않습니다. 그래도 추가할까요?`, '추가')) return;
     if (!v.name) delete v.name;
     addBtn.disabled = true;
     const r = await runApply([{ op: 'add', config: 'dhcp', type: 'host', values: v }]);
@@ -242,10 +266,10 @@ function staticLeaseCard(lanAddr, hosts, leases, reload) {
 
   return h('section', { class: 'card form-card' },
     h('div', { class: 'card-head' }, h('h3', null, '고정 IP 할당')),
-    h('p', { class: 'muted' }, '특정 기기가 항상 같은 내부 주소를 받게 합니다. 기기가 다시 접속하면 적용됩니다.'),
+    h('p', { class: 'muted' }, '특정 기기가 항상 같은 주소를 받게 합니다. 내부 네트워크뿐 아니라 게스트, VLAN 네트워크 대역의 주소도 쓸 수 있습니다. 기기가 다시 접속하면 적용됩니다.'),
     rows.length
       ? h('div', { class: 'table-wrap' }, h('table', null,
-        h('thead', null, h('tr', null, h('th', null, '이름'), h('th', null, 'MAC 주소'), h('th', null, 'IP 주소'), h('th', null, ''))),
+        h('thead', null, h('tr', null, h('th', null, '이름'), h('th', null, 'MAC 주소'), h('th', null, 'IP 주소'), h('th', null, '네트워크'), h('th', null, ''))),
         h('tbody', null, rows)))
       : h('p', { class: 'muted' }, '등록된 고정 할당이 없습니다.'),
     h('h3', { style: 'font-size:14px;margin:16px 0 8px' }, '새 할당 추가'),
